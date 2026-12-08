@@ -1,6 +1,9 @@
 import { useState } from 'react';
 import { Guitar, PanelBottom, PanelLeft, Play, Upload } from 'lucide-react';
 
+import { AddTrackDialog } from '../../editor/AddTrackDialog';
+import type { TrackInput } from '../../editor/songDocument';
+import { useStaffEditor } from '../../editor/useStaffEditor';
 import { useAlphaTab } from '../hooks/useAlphaTab';
 import { MainPanel } from './MainPanel';
 import { MetronomeControls } from './MetronomeControls';
@@ -18,12 +21,44 @@ export function TabPlayer() {
         () => !window.matchMedia('(max-width: 700px)').matches
     );
     const [transportVisible, setTransportVisible] = useState(true);
-    const activeTrack = player.tracks.find(track => track.index === selectedTrack);
+    const [editorVisible, setEditorVisible] = useState(false);
+    const [addTrackOpen, setAddTrackOpen] = useState(false);
+    const activeTrack = player.tracks.find(track => track.index === selectedTrack) ?? player.tracks[0];
+    const displayedTracks = (multipleTracksDisplayed ? player.tracks : activeTrack ? [activeTrack] : [])
+        .map(track => ({ id: track.id, index: track.index, staves: player.editableStaves(track.index) }));
+    const editableStaves = activeTrack ? player.editableStaves(activeTrack.index) : [];
+    const activeSongTrack = activeTrack && player.song?.tracks.find(track => track.id === activeTrack.id);
+    const editor = useStaffEditor({
+        editorEnabled: editorVisible,
+        track: editorVisible && activeTrack && editableStaves.length > 0
+            ? {
+                id: activeTrack.id,
+                index: activeTrack.index,
+                staves: editableStaves,
+                tunings: activeSongTrack?.tunings
+            } : undefined,
+        displayedTracks,
+        measures: player.song?.measures ?? [],
+        bounds: player.notationBounds,
+        readVoiceCount: (trackIndex, staff, measure) => player.voiceCount(trackIndex, staff, measure),
+        readVoice: player.tabVoice,
+        onEdit: (address, edit) => player.applyTabEdit(address, edit, false),
+        onSetTuning: player.setTrackTuning,
+        onAppendMeasure: () => player.appendMeasure(selectedTrack, false)
+    });
 
     function loadDemo() {
         setSelectedTrack(0);
         setMultipleTracksDisplayed(false);
+        setEditorVisible(false);
         player.loadDemo();
+    }
+
+    function addTrack(input: TrackInput) {
+        const index = player.addTrack(input);
+        setSelectedTrack(index);
+        setMultipleTracksDisplayed(false);
+        setEditorVisible(true);
     }
 
     return (
@@ -78,6 +113,7 @@ export function TabPlayer() {
                                 if (file) {
                                     setSelectedTrack(0);
                                     setMultipleTracksDisplayed(false);
+                                    setEditorVisible(false);
                                     void player.loadFile(file);
                                 }
 
@@ -92,22 +128,27 @@ export function TabPlayer() {
                 <TrackPanel
                     hidden={!trackPanelVisible}
                     tracks={player.tracks}
+                    songTracks={player.song?.tracks ?? []}
                     selectedTrack={selectedTrack}
                     multipleTracksDisplayed={multipleTracksDisplayed}
                     ready={player.ready}
                     onMultipleTracksDisplayedChange={showAll => {
                         setMultipleTracksDisplayed(showAll);
+                        setEditorVisible(false);
 
-                        if (showAll) {
-                            player.selectAllTracks();
-                        } else {
-                            player.selectTrack(selectedTrack);
+                        if (!player.closeEditor(selectedTrack, showAll)) {
+                            if (showAll) player.selectAllTracks();
+                            else player.selectTrack(selectedTrack);
                         }
                     }}
                     onSelectTrack={trackIndex => {
+                        const editable = player.editableStaves(trackIndex).length > 0;
                         setSelectedTrack(trackIndex);
                         setMultipleTracksDisplayed(false);
-                        player.selectTrack(trackIndex);
+                        setEditorVisible(editable);
+                        if (window.matchMedia('(max-width: 700px)').matches) setTrackPanelVisible(false);
+                        if (editable) player.showEditor(trackIndex);
+                        else if (!player.closeEditor(trackIndex)) player.selectTrack(trackIndex);
                     }}
                     onSetTrackDisplayMode={(trackIndex, mode) => {
                         if (!multipleTracksDisplayed) {
@@ -115,10 +156,17 @@ export function TabPlayer() {
                         }
 
                         player.setTrackDisplayMode(trackIndex, mode, multipleTracksDisplayed);
+                        setEditorVisible(false);
+                        player.closeEditor(trackIndex, multipleTracksDisplayed);
                     }}
                     onSetTrackMute={player.setTrackMute}
                     onSetTrackSolo={player.setTrackSolo}
                     onSetTrackVolume={player.setTrackVolume}
+                    onAddPedal={player.addPedal}
+                    onSetPedalEnabled={player.setPedalEnabled}
+                    onSetPedalIntensity={player.setPedalIntensity}
+                    onRemovePedal={player.removePedal}
+                    onReorderPedal={player.reorderPedal}
                 />
 
                 <MainPanel
@@ -127,6 +175,19 @@ export function TabPlayer() {
                     title={player.title}
                     trackCount={player.tracks.length}
                     trackName={multipleTracksDisplayed ? 'Все дорожки' : activeTrack?.name}
+                    canEdit={editableStaves.length > 0}
+                    onToggleEditor={() => {
+                        if (!activeTrack) return;
+                        setEditorVisible(!editorVisible);
+                        if (editorVisible) player.closeEditor(activeTrack.index);
+                        else {
+                            setMultipleTracksDisplayed(false);
+                            player.showEditor(activeTrack.index);
+                        }
+                    }}
+                    onAddTrack={() => setAddTrackOpen(true)}
+                    scoreOverlay={editor.overlay}
+                    onScoreClick={editor.onScoreClick}
                     onLoadDemo={loadDemo}
                     error={player.error}
                 />
@@ -167,6 +228,7 @@ export function TabPlayer() {
                     />
                 </div>
             </footer>
+            {addTrackOpen && <AddTrackDialog onAdd={addTrack} onClose={() => setAddTrackOpen(false)} />}
         </div>
     );
 }

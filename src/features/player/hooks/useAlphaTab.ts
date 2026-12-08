@@ -1,13 +1,30 @@
 import { useEffect, useRef, useState } from 'react';
 import * as alphaTab from '@coderline/alphatab';
+import { getEditableStaves, getVoiceCount, importSongDocument, readTabVoice, renderableScore } from '../../editor/alphaTabEditor';
+import {
+    addTrackPedal, createMeasure, createSongDocument, createTrack, editTabVoice, moveTrackPedal,
+    removeTrackPedal, updateSongVoice, updateSongTuning, updateTrackPedal,
+    type EventEdit, type PedalType, type SongDocument, type TrackInput, type VoiceAddress
+} from '../../editor/songDocument';
 import type { Track, TrackDisplayMode } from '../types/Track';
 
 type TrackMixSettings = Pick<Track, 'volume' | 'muted' | 'solo'>;
+
+function applyDisplayMode(track: alphaTab.model.Track, mode: TrackDisplayMode) {
+    for (const staff of track.staves) {
+        staff.showStandardNotation = mode === 'score';
+        staff.showTablature = (mode === 'tab' && staff.isStringed) || (mode === 'drums' && staff.isPercussion);
+    }
+}
 
 export function useAlphaTab() {
     const containerRef = useRef<HTMLDivElement>(null);
     const viewportRef = useRef<HTMLDivElement>(null);
     const apiRef = useRef<alphaTab.AlphaTabApi | null>(null);
+    const songRef = useRef<SongDocument | null>(null);
+    const sourceRef = useRef<{ score: alphaTab.model.Score; restore: () => alphaTab.model.Score } | null>(null);
+    const editingTrackRef = useRef<number | null>(null);
+    const loadRequestRef = useRef(0);
     const trackMixSettingsRef = useRef(new Map<number, TrackMixSettings>());
     const trackDisplayModesRef = useRef(new Map<number, TrackDisplayMode>());
     const metronomeModeRef = useRef<'track' | 'practice'>('track');
@@ -18,6 +35,8 @@ export function useAlphaTab() {
     const [playing, setPlaying] = useState(false);
     const [metronomeMode, setMetronomeModeState] = useState<'track' | 'practice'>('track');
     const [tracks, setTracks] = useState<Track[]>([]);
+    const [song, setSong] = useState<SongDocument | null>(null);
+    const [notationBounds, setNotationBounds] = useState<alphaTab.rendering.BoundsLookup | null>(null);
     const [trackTempo, setTrackTempoState] = useState(120);
     const [trackMeter, setTrackMeter] = useState('4/4');
     const [title, setTitle] = useState('');
@@ -38,8 +57,8 @@ export function useAlphaTab() {
             containerRef.current,
             {
                 core: {
-                    fontDirectory:
-                        `${import.meta.env.BASE_URL}font/`
+                    fontDirectory: `${import.meta.env.BASE_URL}font/`,
+                    includeNoteBounds: true
                 },
                 player: {
                     enablePlayer: true,
@@ -64,14 +83,12 @@ export function useAlphaTab() {
             setTitle(score.title);
             setArtist(score.artist);
             sourceTempoRef.current = score.tempo || 120;
-            setTrackTempoState(sourceTempoRef.current);
+            setTrackTempoState(Math.round(sourceTempoRef.current * api.playbackSpeed));
 
             const firstMasterBar = score.masterBars[0];
-            if (firstMasterBar) {
-                setTrackMeter(
-                    `${firstMasterBar.timeSignatureNumerator}/${firstMasterBar.timeSignatureDenominator}`
-                );
-            }
+            setTrackMeter(firstMasterBar
+                ? `${firstMasterBar.timeSignatureNumerator}/${firstMasterBar.timeSignatureDenominator}`
+                : '4/4');
 
             setTracks(
                 score.tracks.map(track => {
@@ -81,15 +98,15 @@ export function useAlphaTab() {
                     const inferredMode: TrackDisplayMode = isPercussion
                         ? hasTablature ? 'drums' : 'score'
                         : isStringed && hasTablature ? 'tab' : 'score';
-                    const displayMode = trackDisplayModesRef.current.get(track.index)
-                        ?? inferredMode;
+                    const preference = trackDisplayModesRef.current.get(track.index);
+                    const displayMode = preference ?? inferredMode;
+                    if (track.index !== editingTrackRef.current && preference) applyDisplayMode(track, preference);
                     const mix = trackMixSettingsRef.current.get(track.index) ?? {
                         volume: 1,
                         muted: false,
                         solo: false
                     };
 
-                    trackDisplayModesRef.current.set(track.index, displayMode);
                     trackMixSettingsRef.current.set(track.index, mix);
 
                     return {
@@ -99,16 +116,29 @@ export function useAlphaTab() {
                         isPercussion,
                         displayMode,
                         ...mix,
-                        id: 'test'
+                        id: songRef.current?.tracks[track.index]?.id ?? String(track.index)
                     };
                 })
             );
 
-            api.render();
+        });
+
+        api.postRenderFinished.on(() => {
+            if (editingTrackRef.current !== null) setNotationBounds(api.boundsLookup);
         });
 
         api.playerReady.on(() => {
             setReady(true);
+        });
+
+        api.midiLoaded.on(() => {
+            for (const track of api.score?.tracks ?? []) {
+                const mix = trackMixSettingsRef.current.get(track.index);
+                if (!mix) continue;
+                api.changeTrackVolume([track], mix.volume);
+                api.changeTrackMute([track], mix.muted);
+                api.changeTrackSolo([track], mix.solo);
+            }
         });
 
         api.playerStateChanged.on(event => {
@@ -157,28 +187,42 @@ export function useAlphaTab() {
         };
     }, []);
 
-    async function loadFile(file: File) {
+    function replaceSource(restore: () => alphaTab.model.Score) {
         const api = apiRef.current;
-
         if (!api) return;
 
+        const score = restore();
+        const nextSong = importSongDocument(score);
+        const original = restore();
+        api.stop();
+        api.playbackSpeed = 1;
+        trackMixSettingsRef.current.clear();
+        trackDisplayModesRef.current.clear();
+        editingTrackRef.current = null;
+        if (api.settings.display.systemsLayoutMode !== alphaTab.SystemsLayoutMode.Automatic) {
+            api.settings.display.systemsLayoutMode = alphaTab.SystemsLayoutMode.Automatic;
+            api.updateSettings();
+        }
+        setNotationBounds(null);
+        sourceRef.current = { score: original, restore };
+        songRef.current = nextSong;
+        setSong(nextSong);
+        setError('');
+        setPosition({ current: 0, total: 0 });
+        api.renderScore(score);
+    }
+
+    async function loadFile(file: File) {
+        const api = apiRef.current;
+        if (!api) return;
+        const request = ++loadRequestRef.current;
+
         try {
-            const buffer = await file.arrayBuffer();
-
-            api.stop();
-            api.playbackSpeed = 1;
-            trackMixSettingsRef.current.clear();
-            trackDisplayModesRef.current.clear();
-
-            setReady(false);
-            setError('');
-            setPosition({ current: 0, total: 0 });
-
-            if (!api.load(buffer)) {
-                setError('Не удалось загрузить файл');
-            }
+            const bytes = new Uint8Array(await file.arrayBuffer());
+            if (request !== loadRequestRef.current || apiRef.current !== api) return;
+            replaceSource(() => alphaTab.importer.ScoreLoader.loadScoreFromBytes(bytes, api.settings));
         } catch (error) {
-            setError(String(error));
+            if (request === loadRequestRef.current) setError(`Не удалось загрузить файл. ${String(error)}`);
         }
     }
 
@@ -187,14 +231,9 @@ export function useAlphaTab() {
 
         if (!api) return;
 
-        api.stop();
-        api.playbackSpeed = 1;
-        trackMixSettingsRef.current.clear();
-        trackDisplayModesRef.current.clear();
-        setReady(false);
-        setError('');
+        ++loadRequestRef.current;
 
-        api.tex(String.raw`
+        const demo = String.raw`
             \title "Signal in the Static"
             \artist "Riff Studio"
             \tempo 136
@@ -248,7 +287,151 @@ export function useAlphaTab() {
             :8 (KickHit@5 HiHatClosed@1) HiHatClosed@1 (SnareHit@3 HiHatClosed@1) HiHatClosed@1 (KickHit@5 HiHatClosed@1) (KickHit@5 HiHatClosed@1) (SnareHit@3 HiHatClosed@1) HiHatClosed@1 |
             :8 (KickHit@5 HiHatClosed@1) HiHatClosed@1 (SnareHit@3 HiHatClosed@1) HiHatClosed@1 (KickHit@5 HiHatClosed@1) HiHatClosed@1 (SnareHit@3 HiHatClosed@1) (KickHit@5 HiHatClosed@1) |
             :8 (KickHit@5 HiHatClosed@1) HiHatClosed@1 (SnareHit@3 HiHatClosed@1) HiHatClosed@1 (KickHit@5 HiHatClosed@1) HiHatClosed@1 (SnareHit@3 HiHatClosed@1) (KickHit@5 HiHatClosed@1) |
-        `);
+        `;
+        try {
+            replaceSource(() => {
+                const importer = new alphaTab.importer.AlphaTexImporter();
+                importer.initFromString(demo, api.settings);
+                return importer.readScore();
+            });
+        } catch (error) {
+            setError(String(error));
+        }
+    }
+
+    function commitSong(
+        nextSong: SongDocument, trackIndex: number, showAll: boolean, editingTrack = editingTrackRef.current
+    ) {
+        const api = apiRef.current;
+        if (!api) throw new Error('Партитура ещё загружается.');
+        const layoutMode = editingTrack === null
+            ? alphaTab.SystemsLayoutMode.Automatic
+            : alphaTab.SystemsLayoutMode.UseModelLayout;
+        if (api.settings.display.systemsLayoutMode !== layoutMode) {
+            api.settings.display.systemsLayoutMode = layoutMode;
+            api.updateSettings();
+        }
+        const editor = editingTrack === null ? undefined : { trackIndex: editingTrack, original: sourceRef.current?.score };
+        const score = renderableScore(nextSong, sourceRef.current?.restore(), api.settings, editor);
+        ++loadRequestRef.current;
+        api.stop();
+        editingTrackRef.current = editingTrack;
+        setNotationBounds(null);
+        songRef.current = nextSong;
+        setSong(nextSong);
+        setError('');
+        api.renderScore(score, showAll ? [-1] : [trackIndex]);
+    }
+
+    function showEditor(trackIndex: number) {
+        const current = songRef.current;
+        if (current && editingTrackRef.current !== trackIndex) commitSong(current, trackIndex, false, trackIndex);
+    }
+
+    function closeEditor(trackIndex: number, showAll = false) {
+        const current = songRef.current;
+        if (current && editingTrackRef.current !== null) {
+            commitSong(current, trackIndex, showAll, null);
+            return true;
+        }
+        return false;
+    }
+
+    function addTrack(input: TrackInput): number {
+        const previous = songRef.current ?? createSongDocument();
+        const trackIndex = previous.tracks.length;
+        commitSong({
+            ...previous,
+            measures: previous.measures.length ? previous.measures : [createMeasure()],
+            tracks: [...previous.tracks, createTrack(input)]
+        }, trackIndex, false, trackIndex);
+        return trackIndex;
+    }
+
+    function appendMeasure(trackIndex: number, showAll: boolean) {
+        const previous = songRef.current;
+        if (!previous) return;
+        const last = previous.measures.at(-1);
+        commitSong({
+            ...previous,
+            measures: [...previous.measures, createMeasure(last?.numerator, last?.denominator)]
+        }, trackIndex, showAll);
+    }
+
+    function applyTabEdit(address: VoiceAddress, edit: EventEdit, showAll: boolean) {
+        const previous = songRef.current;
+        if (!previous) return;
+        const voice = readTabVoice(previous, sourceRef.current?.score, address);
+        if (!voice) throw new Error('Этот голос недоступен для редактирования.');
+        const events = editTabVoice(voice, edit);
+        if (events === voice.events) return;
+        const index = previous.tracks.findIndex(track => track.id === address.trackId);
+        commitSong(updateSongVoice(previous, address, events), index, showAll);
+    }
+
+    function setTrackTuning(trackId: string, staff: number, string: number, pitch: number) {
+        const previous = songRef.current;
+        if (!previous) return;
+        const nextSong = updateSongTuning(previous, trackId, staff, string, pitch);
+        const index = previous.tracks.findIndex(track => track.id === trackId);
+        commitSong(nextSong, index, false);
+    }
+
+    function updatePedalDocument(update: (current: SongDocument) => SongDocument) {
+        const current = songRef.current;
+        if (!current) return;
+        const next = update(current);
+        songRef.current = next;
+        setSong(next);
+    }
+
+    function addPedal(trackIndex: number, type: PedalType) {
+        updatePedalDocument(current => {
+            const track = current.tracks[trackIndex];
+            return track ? addTrackPedal(current, track.id, type) : current;
+        });
+    }
+
+    function setPedalEnabled(trackIndex: number, pedalId: string, enabled: boolean) {
+        updatePedalDocument(current => {
+            const track = current.tracks[trackIndex];
+            return track ? updateTrackPedal(current, track.id, pedalId, { enabled }) : current;
+        });
+    }
+
+    function setPedalIntensity(trackIndex: number, pedalId: string, intensity: number) {
+        updatePedalDocument(current => {
+            const track = current.tracks[trackIndex];
+            return track ? updateTrackPedal(current, track.id, pedalId, { intensity }) : current;
+        });
+    }
+
+    function removePedal(trackIndex: number, pedalId: string) {
+        updatePedalDocument(current => {
+            const track = current.tracks[trackIndex];
+            return track ? removeTrackPedal(current, track.id, pedalId) : current;
+        });
+    }
+
+    function reorderPedal(trackIndex: number, pedalId: string, offset: -1 | 1) {
+        updatePedalDocument(current => {
+            const track = current.tracks[trackIndex];
+            return track ? moveTrackPedal(current, track.id, pedalId, offset) : current;
+        });
+    }
+
+    function editableStaves(trackIndex: number) {
+        const track = song?.tracks[trackIndex];
+        return track ? getEditableStaves(track, sourceRef.current?.score) : [];
+    }
+
+    function voiceCount(trackIndex: number, staff: number, measure: number) {
+        const track = song?.tracks[trackIndex];
+        return track ? getVoiceCount(track, sourceRef.current?.score, staff, measure) : 1;
+    }
+
+    function tabVoice(address: VoiceAddress) {
+        return song ? readTabVoice(song, sourceRef.current?.score, address) : undefined;
     }
 
     function playPause() {
@@ -335,7 +518,7 @@ export function useAlphaTab() {
         const stateTrack = tracks.find(track => track.index === index);
         if (!stateTrack) return;
         if (mode === 'tab' && !stateTrack.isStringed) return;
-        if (mode === 'drums' && !stateTrack.isPercussion) return;
+        if (mode === 'drums' && (!stateTrack.isPercussion || !stateTrack.isStringed)) return;
 
         trackDisplayModesRef.current.set(index, mode);
         updateTrack(index, { displayMode: mode });
@@ -346,18 +529,7 @@ export function useAlphaTab() {
 
         if (!api || !score || !track) return;
 
-        for (const staff of track.staves) {
-            if (mode === 'score') {
-                staff.showStandardNotation = true;
-                staff.showTablature = false;
-            } else if (mode === 'tab') {
-                staff.showStandardNotation = false;
-                staff.showTablature = staff.isStringed;
-            } else {
-                staff.showStandardNotation = false;
-                staff.showTablature = staff.isPercussion;
-            }
-        }
+        applyDisplayMode(track, mode);
 
         if (showAllTracks) {
             api.renderTracks(score.tracks);
@@ -365,7 +537,6 @@ export function useAlphaTab() {
             api.renderTracks([track]);
         }
 
-        api.render();
     }
 
     function updateTrack(index: number, patch: Partial<Track>) {
@@ -427,6 +598,8 @@ export function useAlphaTab() {
         playing,
         metronomeMode,
         tracks,
+        song,
+        notationBounds,
         trackTempo,
         trackMeter,
         title,
@@ -436,6 +609,20 @@ export function useAlphaTab() {
 
         loadFile,
         loadDemo,
+        addTrack,
+        showEditor,
+        closeEditor,
+        appendMeasure,
+        applyTabEdit,
+        setTrackTuning,
+        addPedal,
+        setPedalEnabled,
+        setPedalIntensity,
+        removePedal,
+        reorderPedal,
+        editableStaves,
+        voiceCount,
+        tabVoice,
         playPause,
         stop,
         seek,
